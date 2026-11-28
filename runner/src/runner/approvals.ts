@@ -10,12 +10,14 @@ import type { QuestionAnswer, QuestionRequest, ToolApprovalAnswer, ToolApprovalR
 import { approvalTitle, type AgentApprovalRequest } from '../threadbear-mcp.ts';
 import crypto from 'node:crypto';
 import type { PendingApproval, ThreadState } from '../runner.ts';
-import { matchAnswers } from '../runner.ts';
+import { matchAnswers } from './messages.ts';
 import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN, type SecretFiles } from '../secrets.ts';
 import { START_CARD, type RequestAnswer } from '../cross-runner.ts';
 import { noAppToAllow } from '../app-seen.ts';
 import { REMOTE_ALLOW_REFUSED, remoteCardShowsAll } from '../tools.ts';
 import { reviewCard, reviewerLeftIt, reviewsCards, type CardForReview, type CardVerdict } from './card-review.ts';
+import { cliHears } from '../cli-session.ts';
+import { HELPER_REPORT } from '../coordinator-policy.ts';
 
 export type SecretRequest = { label: string; reason: string; placeholder?: string; timeoutMinutes?: number; toolUseId?: string; signal?: AbortSignal };
 export type SecretAnswer = ({ status: 'saved' } & SecretFiles) | { status: 'declined' | 'expired'; message?: string };
@@ -49,7 +51,7 @@ export const approvalsPart = {
     decision: ApprovalDecision;
     message?: string;
     answers?: Record<string, string>;
-    // Answers to the calls queued on the card (docs/protocol.md, "Queued calls").
+    // Answers to the calls queued on the card (docs/protocol/threads.md, "Queued calls").
     queued?: QueuedAnswers;
     // From the phone or another Mac's view of this runner, through the
     // backend (sync.ts), which show only a line of a card's input.
@@ -108,7 +110,7 @@ export const approvalsPart = {
     return {};
   },
 
-  // plans.approve (docs/protocol.md, "Plan first"): Go ahead on a plan card.
+  // plans.approve (docs/protocol/threads.md, "Plan first"): Go ahead on a plan card.
   // Claude's plan is an ExitPlanMode call waiting on its approval, which
   // this allows. Otherwise (Codex, whose plan ends its turn, or Claude's
   // after a restart dropped the call) the thread leaves plan mode and Mike
@@ -120,8 +122,9 @@ export const approvalsPart = {
     const call = [...rt.approvals.values()].find((p) => p.kind === 'tool' && p.plan === params.itemId);
     if (call) return this.respondApproval({ threadId: params.threadId, approvalId: call.approvalId, decision: 'allow' });
     const mode = this.leavePlan(st);
+    const gen = rt.generation;
     rt.session?.setPermissionMode(mode).catch(() => {
-      rt.releaseWhenIdle = true;
+      this.cli(st, { kind: 'leave', gen });
     });
     this.send(params.threadId, PLAN_GO_AHEAD);
     return {};
@@ -144,17 +147,21 @@ export const approvalsPart = {
   // it gets a turn. A background subagent's (no toolUseId) gets none: it's
   // between the subagent and Mike, whatever the agent is doing. A turn opened
   // for one held Mike's messages back until the CLI next ran one, and ending
-  // it cleared the asks of the turn before (docs/protocol.md, "A subagent's
+  // it cleared the asks of the turn before (docs/protocol/needs-you.md, "A subagent's
   // card").
   turnForRequest(this: Runner, st: ThreadState, gen: number, main = true): boolean {
     const { rt } = st;
-    if (rt.generation !== gen || rt.closing || this.stopping) return false;
+    if (cliHears(rt, gen) !== 'current' || this.stopping) return false;
     if (main && !rt.turn) this.openCliTurn(st);
     return true;
   },
 
   requestApproval(this: Runner, st: ThreadState, gen: number, req: ToolApprovalRequest): Promise<ToolApprovalAnswer> {
     if (!this.turnForRequest(st, gen, Boolean(req.toolUseId))) return Promise.resolve({ decision: 'expired', message: 'The thread is shutting down.' });
+    if (st.rec.coordinatorHelperFor) {
+      this.coordinators?.recordHelperQuestion(st.rec.id, [{ question: `Approval needed: ${req.title}`, header: 'Approval', options: [], multiSelect: false }]);
+      return Promise.resolve({ decision: 'deny', message: HELPER_REPORT });
+    }
     // A plan is Mike's to approve, whatever the mode.
     // Codex's file change card names the files but not the change (that
     // comes as edit.diff), so the reviewer couldn't see what it allows.
@@ -197,7 +204,7 @@ export const approvalsPart = {
       rt.reviews?.delete(id);
       signal?.removeEventListener('abort', onAbort);
     }
-    if (rt.generation !== gen || rt.closing || rt.deleted || this.stopping) return { decision: 'expired', message: 'The thread is shutting down.' };
+    if (cliHears(rt, gen) !== 'current' || rt.deleted || this.stopping) return { decision: 'expired', message: 'The thread is shutting down.' };
     // Still on Auto: switched to Ask or Plan meanwhile, it's Mike's card.
     if (verdict.allow && !entry.stale && reviewsCards(this, st)) {
       this.emit(st, { type: 'system.note', text: `Allowed by the reviewer: ${card.title}. ${verdict.why}` }, rt.turn?.turnId);
@@ -250,7 +257,11 @@ export const approvalsPart = {
   requestAgentApproval(this: Runner, threadId: string, req: AgentApprovalRequest): Promise<ToolApprovalAnswer> {
     const st = this.mustGet(threadId);
     if (!this.turnForRequest(st, st.rt.generation)) return Promise.resolve({ decision: 'expired', message: 'The thread is not running a turn.' });
-    if (reviewsCards(this, st)) return this.reviewThenCard(st, st.rt.generation, req, req.signal, () => this.agentApprovalCard(st, req));
+    if (st.rec.coordinatorHelperFor) {
+      this.coordinators?.recordHelperQuestion(st.rec.id, [{ question: `Approval needed: ${req.title}`, header: 'Approval', options: [], multiSelect: false }]);
+      return Promise.resolve({ decision: 'deny', message: HELPER_REPORT });
+    }
+    if (!req.noReview && reviewsCards(this, st)) return this.reviewThenCard(st, st.rt.generation, req, req.signal, () => this.agentApprovalCard(st, req));
     return this.agentApprovalCard(st, req);
   },
 
@@ -277,6 +288,10 @@ export const approvalsPart = {
 
   requestQuestion(this: Runner, st: ThreadState, gen: number, req: QuestionRequest): Promise<QuestionAnswer> {
     if (!this.turnForRequest(st, gen, Boolean(req.toolUseId))) return Promise.resolve({ answers: null, message: 'Threadbear closed this question before the user saw it: the thread is shutting down.' });
+    if (st.rec.coordinatorHelperFor) {
+      this.coordinators?.recordHelperQuestion(st.rec.id, req.questions);
+      return Promise.resolve({ answers: null, message: HELPER_REPORT });
+    }
     const approvalId = crypto.randomUUID();
     const body: EventBody = { type: 'question.requested', approvalId, questions: req.questions };
     if (req.toolUseId) body.itemId = req.toolUseId;
@@ -285,12 +300,13 @@ export const approvalsPart = {
     });
   },
 
-  // ask_secret (docs/protocol.md, "Secrets"): a card that waits for Mike to
+  // ask_secret (docs/protocol/threads.md, "Secrets"): a card that waits for Mike to
   // type a secret on the Mac or the phone. Resolves with the file's paths,
   // or declined or expired; never with the value.
   requestSecret(this: Runner, threadId: string, req: SecretRequest): Promise<SecretAnswer> {
     const st = this.mustGet(threadId);
     if (!this.turnForRequest(st, st.rt.generation)) return Promise.resolve({ status: 'expired', message: 'The thread is not running a turn.' });
+    if (st.rec.coordinatorHelperFor) return Promise.resolve({ status: 'declined', message: HELPER_REPORT });
     const approvalId = crypto.randomUUID();
     const body: EventBody = { type: 'secret.requested', approvalId, label: req.label, reason: req.reason };
     if (req.placeholder) body.placeholder = req.placeholder;
@@ -312,6 +328,7 @@ export const approvalsPart = {
   requestCard(this: Runner, threadId: string, c: { approvalId: string; title: string; input: Record<string, unknown>; minutes: number; check: () => Promise<RequestAnswer> }): Promise<RequestAnswer> {
     const st = this.mustGet(threadId);
     if (!this.turnForRequest(st, st.rt.generation)) return Promise.resolve({ status: 'expired', message: 'The thread is not running a turn.' });
+    if (st.rec.coordinatorHelperFor) return Promise.resolve({ status: 'declined', message: HELPER_REPORT });
     const body: EventBody = { type: 'approval.requested', approvalId: c.approvalId, name: START_CARD, title: c.title, input: c.input, options: ['allow', 'deny'] };
     return new Promise((resolve) => {
       const timer = this.clock.setTimeout(() => this.expireApproval(st, c.approvalId, 'No answer in time.'), c.minutes * 60_000);

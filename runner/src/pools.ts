@@ -1,4 +1,4 @@
-// Pools (docs/protocol.md, "Pools"): a named, ordered list of logins of any
+// Pools (docs/protocol/settings.md, "Pools"): a named, ordered list of logins of any
 // provider. A thread in a pool runs each turn on whichever of its logins
 // has room, and moves when the one it's on runs dry. Everything here is
 // pure, so the rules can be tested without a runner; runner.ts calls it.
@@ -155,8 +155,14 @@ export function poolAccounts(pool: Pool, accounts: Account[]): Account[] {
 // login) wins a tie, and is taken when its usage isn't known, as
 // pickAccount does: nothing says another has more room. undefined when
 // none has room. `exclude` leaves logins out (the one that just ran dry).
-export function pickInPool(pool: Pool, accounts: Account[], o: { provider: Provider; exclude?: string[]; current?: string; prefer?: string; now?: number }): string | undefined {
-  const members = poolAccounts(pool, accounts).filter((a) => a.provider === o.provider && !o.exclude?.includes(a.id));
+type LoginPick = { provider: Provider; exclude?: string[]; current?: string; prefer?: string; now?: number };
+
+export function pickInPool(pool: Pool, accounts: Account[], o: LoginPick): string | undefined {
+  return pickLogin(poolAccounts(pool, accounts), o);
+}
+
+export function pickLogin(accounts: Account[], o: LoginPick): string | undefined {
+  const members = accounts.filter((a) => a.provider === o.provider && !o.exclude?.includes(a.id));
   const current = members.find((a) => a.id === o.current);
   if (current && loginOk(current)) return current.id;
   const preferred = members.find((a) => a.id === o.prefer && !loginOut(a));
@@ -313,7 +319,7 @@ export function findPool(pools: Pool[], q: string): Pool | undefined {
 
 // ---------------------------------------------------------- shared pools
 
-// Pools shared between runners through the backend (docs/protocol.md,
+// Pools shared between runners through the backend (docs/protocol/settings.md,
 // "Pools", "Shared between runners"). Login ids are each runner's own
 // (claude-main is a different login on each machine), so a shared pool
 // names its logins by provider and email; one with no email known is

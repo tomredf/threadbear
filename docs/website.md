@@ -32,11 +32,13 @@ Built 28 Oct 2026 (thread 66935d23).
   threads, live then archived, newest first, from `phone:projectThreads`
   for that runner's project (Show
   more for older ones). A runner's page has its CPU, memory and disk, reported
-  only while that view is open (docs/protocol.md, Sync, "Runner figures"), and
+  only while that view is open (docs/protocol/moves.md, Sync, "Runner figures"), and
   its tile an orange dot while it's low on memory or disk. The sidebar and rail
   read `phone:wakes`, not the schedules. On a phone the rail is a tab bar, with Runners and Usage under
   More. The pencil beside the search starts a thread (`/new`, `phone:create`)
-  on the runner's default folder and login. And a
+  on the runner's default folder, with a model and effort picker (since 26
+  Nov; `web/src/new-thread-choices.ts`, a port of the iPhone's
+  `NewThreadChoices`) listing the models its runner has logins for. And a
   thread whose finished turns fold to "Worked for 4m 12s" and the reply
   (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), with the
   pending approval, the end_turn card of asks or the done card's
@@ -61,12 +63,16 @@ Built 28 Oct 2026 (thread 66935d23).
 
 ## Sharing
 
-A thread can be shared by link (docs/protocol.md, "Sharing"): from the
-share button beside the Mac app's ... menu, or from the website, where
+A thread can be shared by link (docs/protocol/runners.md, "Sharing"): from the
+share button beside the Mac app's ... menu, Share… in a thread's menu in the
+iPhone and Android apps, or from the website, where
 Mike's own thread page and the shared page (when he's signed in) have a
 Share button: Share with a link, Copy, Stop sharing, and on his thread
 page New link. Those queue a `share` command (`phone:share`) the runner
-applies, as the Mac's button does. Built 28-29 Oct 2026 (thread ec75fe8b,
+applies, as the Mac's button does. The phones (since 22 Nov:
+`ios/Threadbear/ShareThreadSheet.swift`, Android's `ShareThreadSheet.kt`)
+add the system share sheet to Copy, and build the link from `phone:me`'s
+`site`. Built 28-29 Oct 2026 (thread ec75fe8b,
 backend APIs 7 and 8).
 
 The link is `<site>/s/<slug>`, a page with no sign-in (`web/src/share.tsx`),
@@ -101,7 +107,7 @@ which checks at every request that the thread is still shared under that
 link, so a saved picture URL stops with the share, and only real
 pictures from the thread's media folder (attachments, tool pictures, and
 what the agent copies into `THREADBEAR_MEDIA_DIR`), never its working
-folder or a temp folder (docs/protocol.md, "Sharing"). A picture written in
+folder or a temp folder (docs/protocol/runners.md, "Sharing"). A picture written in
 a message's Markdown (`src`) takes the place of that Markdown image; the
 rest go after the row they came with. Mike's own thread page shows them
 too (`phone:messages` returns them), with what he pasted into his own messages
@@ -116,7 +122,7 @@ else for now, and it needed a Resend key Threadbear doesn't have.
 ## Signing in
 
 The browser holds a browser token (`convex/tokens.ts`) in localStorage. The
-Mac app gets one for it through the runner (docs/protocol.md "Devices"):
+Mac app gets one for it through the runner (docs/protocol/moves.md "Devices"):
 Settings › Phone & browser › "Open signed in" opens the site in the default
 browser with a one-use sign-in code in the link's `#fragment`, which the
 page trades for the token (`tokens:claim`) and wipes from the address bar,
@@ -146,7 +152,7 @@ clicked through from a page laid over a hidden frame.
 
 From a terminal, by someone logged in to the Convex team:
 
-    npm run web:sign-in                  # Chrome on this Mac, prod, 90 days
+    npm run web:sign-in                  # the default browser, prod, 90 days
     npm run web:sign-in -- --qr          # a QR code for another device
     npm run web:sign-in -- --dev         # the dev deployment's site
     npm run web:sign-in -- --local       # Vite on localhost:5181, dev data
@@ -185,4 +191,5 @@ checkout's in for the upload and delete it after.
 - Signing in from a browser without the Mac to hand (e.g. approve a new
   browser from the iPhone app). A QR code for another device's browser is
   still `npm run web:sign-in -- --qr`.
-- Sharing from the iPhone app or an agent's tools.
+- Sharing from an agent's tools (the iPhone and Android apps have it,
+  from a thread's menu).

@@ -53,13 +53,57 @@ test('a call that opens empty waits for its input, then one row', () => {
   assert.deepEqual(n.handle({ ...running, status: 'in_progress' }), [], 'and only one row');
 });
 
-test('a permission request brings the row and the preview, ahead of the card', () => {
+test('a permission request brings the row and the preview once a card is put up, not before', () => {
   const n = new AcpNormalizer(ctx);
   n.handle(pending);
   const seen = n.noteCall({ toolCallId: 'c1', title: '/w/a.txt', kind: 'edit', status: 'pending', locations: [{ path: '/w/a.txt' }], rawInput: { filepath: '/w/a.txt', diff: 'x' }, content: [{ type: 'diff', path: '/w/a.txt', oldText: '', newText: 'hi' }] });
-  assert.deepEqual(kinds(seen.events), ['tool.call', 'edit.diff']);
   assert.deepEqual(seen.paths, ['/w/a.txt']);
   assert.equal(seen.kind, 'edit');
+  assert.deepEqual(kinds(n.closeOpen('Stopped')), [], 'allowed without a card and never run: no row to leave failed');
+  assert.deepEqual(kinds(n.showCall(seen.id)), ['tool.call', 'edit.diff']);
+  assert.deepEqual(kinds(n.showCall(seen.id)), [], 'and only one');
+});
+
+test('a call run under another id than its request takes over the request\'s row only when it plainly is that call', () => {
+  const n = new AcpNormalizer(ctx, { movesAskedCalls: true });
+  const seen = n.noteCall({ toolCallId: 'ask1', title: 'Run create_file?', kind: 'edit', rawInput: { TargetFile: '/w/a.js', CodeContent: 'hi' }, content: [{ type: 'diff', path: '/w/a.js', oldText: null, newText: 'hi' }] });
+  // Not yet answered, then refused: another call on the file is its own row.
+  assert.equal((n.handle({ sessionUpdate: 'tool_call', toolCallId: 's:0', kind: 'edit', status: 'in_progress', rawInput: { file_path: '/w/a.js' } })[0] as { event: { itemId: string } }).event.itemId, 's:0', 'not while its card waits');
+  const refused = n.noteCall({ toolCallId: 'ask0', kind: 'edit', rawInput: { TargetFile: '/w/a.js' } });
+  n.answered(refused.id, false);
+  assert.equal((n.handle({ sessionUpdate: 'tool_call', toolCallId: 's:00', kind: 'edit', status: 'in_progress', rawInput: { file_path: '/w/a.js' } })[0] as { event: { itemId: string } }).event.itemId, 's:00', 'nor once refused');
+  n.answered(seen.id, true);
+  // Another file, or a relative path, is another call.
+  assert.deepEqual(kinds(n.handle({ sessionUpdate: 'tool_call', toolCallId: 's:1', kind: 'edit', status: 'in_progress', rawInput: { file_path: '/w/b.js' } })), ['tool.call']);
+  assert.deepEqual(kinds(n.handle({ sessionUpdate: 'tool_call', toolCallId: 's:2', kind: 'edit', status: 'in_progress', rawInput: { file_path: 'a.js' } })), ['tool.call']);
+  const run = n.handle({ sessionUpdate: 'tool_call', toolCallId: 's:3', kind: 'edit', status: 'in_progress', rawInput: { file_path: '/w/a.js' } });
+  assert.deepEqual(kinds(run), ['tool.call', 'edit.diff']);
+  assert.equal((run[0] as { event: { itemId: string } }).event.itemId, seen.id);
+  // What the new call says stays its own, for the permission checks.
+  assert.deepEqual(n.noteCall({ toolCallId: 's:3', kind: 'edit', rawInput: { file_path: '/w/a.js' } }).input, { file_path: '/w/a.js' });
+  const end = n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 's:3', status: 'completed' });
+  assert.deepEqual(end.map((o) => (o as { event: { itemId: string; ok: boolean } }).event).map((e) => [e.itemId, e.ok]), [[seen.id, true]]);
+  // A new file's text with a patch-like line in it still matches by its file.
+  const n3 = new AcpNormalizer(ctx, { movesAskedCalls: true });
+  n3.noteCall({ toolCallId: 'ask3', kind: 'edit', rawInput: { TargetFile: '/w/doc.md', CodeContent: 'title\n--- section\nbody' }, content: [{ type: 'diff', path: '/w/doc.md', oldText: null, newText: 'title\n--- section\nbody' }] });
+  n3.answered('ask3', true);
+  assert.equal((n3.handle({ sessionUpdate: 'tool_call', toolCallId: 's:5', kind: 'edit', status: 'in_progress', rawInput: { file_path: '/w/doc.md' } })[0] as { event: { itemId: string } }).event.itemId, 'ask3');
+  // A call whose first frame names no file is matched once one does, and a
+  // card it asks for later names the row it shows on.
+  const n4 = new AcpNormalizer(ctx, { movesAskedCalls: true });
+  n4.noteCall({ toolCallId: 'ask4', kind: 'edit', rawInput: { TargetFile: '/w/b.js' } });
+  n4.answered('ask4', true);
+  assert.deepEqual(n4.handle({ sessionUpdate: 'tool_call', toolCallId: 's:6', kind: 'edit', status: 'pending', rawInput: {} }), []);
+  assert.equal((n4.handle({ sessionUpdate: 'tool_call_update', toolCallId: 's:6', status: 'in_progress', rawInput: { file_path: '/w/b.js' } })[0] as { event: { itemId: string } }).event.itemId, 'ask4');
+  assert.equal(n4.noteCall({ toolCallId: 's:6', kind: 'edit', rawInput: { file_path: '/w/b.js' } }).row, 'ask4');
+  // One allowed without a card that never ran is gone at the turn's end.
+  const n2 = new AcpNormalizer(ctx, { movesAskedCalls: true });
+  n2.noteCall({ toolCallId: 'ask2', kind: 'edit', rawInput: { TargetFile: '/w/a.js' } });
+  n2.answered('ask2', true);
+  n2.closeOpen('Stopped');
+  assert.equal((n2.handle({ sessionUpdate: 'tool_call', toolCallId: 's:9', kind: 'edit', status: 'in_progress', rawInput: { file_path: '/w/a.js' } })[0] as { event: { itemId: string } }).event.itemId, 's:9', 'a later turn\'s edit is its own row');
+  // Taken once: a second call on the same file is a row of its own.
+  assert.equal((n.handle({ sessionUpdate: 'tool_call', toolCallId: 's:4', kind: 'edit', status: 'in_progress', rawInput: { file_path: '/w/a.js' } })[0] as { event: { itemId: string } }).event.itemId, 's:4');
 });
 
 test('a rejected call fails with what was said', () => {
@@ -77,6 +121,26 @@ test('output only in rawOutput still shows', () => {
   n.handle({ sessionUpdate: 'tool_call', toolCallId: 'c2', title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'ls' } });
   const out = n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'c2', status: 'completed', rawOutput: { output: 'a b' } });
   assert.equal((out[0] as { event: { text: string } }).event.text, 'a b');
+
+  // Antigravity sends a plain string rawOutput on failed MCP calls (e.g. end_turn refusals).
+  n.handle({ sessionUpdate: 'tool_call', toolCallId: 'c2s', title: 'threadbear_end_turn', status: 'in_progress', rawInput: { needs: 'nothing' } });
+  const strOut = n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'c2s', status: 'failed', rawOutput: 'Not ended: please write your reply first.' });
+  assert.equal((strOut[0] as { event: { ok: boolean; text: string } }).event.ok, false);
+  assert.equal((strOut[0] as { event: { text: string } }).event.text, 'Not ended: please write your reply first.');
+
+  // Array rawOutput and object rawOutput.content / message.
+  n.handle({ sessionUpdate: 'tool_call', toolCallId: 'c2a', title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'echo hi' } });
+  const arrOut = n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'c2a', status: 'completed', rawOutput: [{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }] });
+  assert.equal((arrOut[0] as { event: { text: string } }).event.text, 'first\nsecond');
+
+  n.handle({ sessionUpdate: 'tool_call', toolCallId: 'c2m', title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'false' } });
+  const msgOut = n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'c2m', status: 'failed', rawOutput: { message: 'boom' } });
+  assert.equal((msgOut[0] as { event: { text: string } }).event.text, 'boom');
+
+  // Direct text blocks in content (without an outer { type: 'content' } wrapper).
+  n.handle({ sessionUpdate: 'tool_call', toolCallId: 'c2d', title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'echo ok' } });
+  const directOut = n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'c2d', status: 'completed', content: [{ type: 'text', text: 'direct text' }] });
+  assert.equal((directOut[0] as { event: { text: string } }).event.text, 'direct text');
 });
 
 test('whatever is open closes when the agent goes', () => {
@@ -150,4 +214,36 @@ test("a use_tool call whose arguments stream in after it starts is still the too
   const ev = (out[0] as { event: { name: string; input: unknown } }).event;
   assert.equal(ev.name, 'mcp__threadbear__end_turn');
   assert.deepEqual(ev.input, { needs: 'nothing' });
+});
+
+test("Antigravity's create_file, frame by frame as 1.4.5 sends it: one row, which succeeds", () => {
+  const n = new AcpNormalizer(ctx, { movesAskedCalls: true });
+  const f = '/w/hello.txt';
+  const proposed = { toolCallId: 'hex1', title: 'Run create_file?', kind: 'edit', status: 'pending', content: [{ path: f, newText: 'hi\n', type: 'diff' }], locations: [{ path: f }], rawInput: { CodeContent: 'hi\n', Overwrite: true, TargetFile: f } };
+  const out = [...n.handle({ sessionUpdate: 'tool_call', ...proposed })];
+  const seen = n.noteCall(proposed);
+  n.answered(seen.id, true);
+  out.push(...n.handle({ sessionUpdate: 'tool_call', toolCallId: 'sess:1', title: 'Running edit_file', kind: 'edit', status: 'in_progress', locations: [{ path: f }], rawInput: { file_path: f } }));
+  out.push(...n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'sess:1', status: 'completed', rawOutput: 'Create hello.txt file' }));
+  out.push(...n.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'hex1', status: 'failed', rawOutput: 'Tool call was approved but never executed.' }));
+  out.push(...n.closeOpen('Stopped'));
+  const evs = out.map((o) => (o as { event: { type: string; itemId: string; ok?: boolean } }).event);
+  assert.deepEqual(evs.filter((e) => e.type === 'tool.call').map((e) => e.itemId), ['hex1']);
+  assert.deepEqual(evs.filter((e) => e.type === 'tool.result').map((e) => [e.itemId, e.ok]), [['hex1', true]]);
+});
+
+test('a proposed call never takes an allowed request\'s row, and an agent that keeps its ids never has one taken', () => {
+  const f = '/w/a.txt';
+  const go = (n: AcpNormalizer) => {
+    n.handle({ sessionUpdate: 'tool_call', toolCallId: 'A', kind: 'edit', status: 'pending', locations: [{ path: f }], rawInput: { TargetFile: f, CodeContent: 'one' } });
+    n.answered(n.noteCall({ toolCallId: 'A', kind: 'edit', locations: [{ path: f }], rawInput: { TargetFile: f, CodeContent: 'one' } }).id, true);
+  };
+  const n = new AcpNormalizer(ctx, { movesAskedCalls: true });
+  go(n);
+  const b = n.handle({ sessionUpdate: 'tool_call', toolCallId: 'B', kind: 'edit', status: 'pending', locations: [{ path: f }], rawInput: { TargetFile: f, CodeContent: 'two' } });
+  assert.equal((b.find((o) => (o as { event: { type: string } }).event.type === 'tool.call') as { event: { itemId: string } }).event.itemId, 'B');
+  const other = new AcpNormalizer(ctx);
+  go(other);
+  const c = other.handle({ sessionUpdate: 'tool_call', toolCallId: 'C', kind: 'edit', status: 'in_progress', locations: [{ path: f }], rawInput: { file_path: f } });
+  assert.equal((c.find((o) => (o as { event: { type: string } }).event.type === 'tool.call') as { event: { itemId: string } }).event.itemId, 'C');
 });

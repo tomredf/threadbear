@@ -1,4 +1,4 @@
-// Projects: a grouping above folders (docs/protocol.md, "Projects"). A
+// Projects: a grouping above folders (docs/protocol/projects.md, "Projects"). A
 // project can have several folders, a thread can be in several projects,
 // and each keeps goals, state and notes that carry forward from thread to
 // thread. Nobody has to make them: the librarian (librarian.ts) and the
@@ -23,7 +23,7 @@ import type { PatchThread } from './patches.ts';
 import type { ProjectFolder } from './patches.ts';
 import { atomicWriteFileSync, isDirectory, readJsonSync } from './fsutil.ts';
 import { expandHome } from './config.ts';
-import { fileHash, removeIcons, storeIcon } from './project-icons.ts';
+import { fileHash, removeIcons, storeIcon, storedIconOkSync } from './project-icons.ts';
 import { trimEndOf, trimStartOf } from './linear-text.ts';
 import type { TaskBoards } from './notion-tasks.ts';
 
@@ -41,6 +41,7 @@ export type IconChoice = { path?: string; symbol?: string };
 // one (which saves it, sends its summary and says what changed), and the
 // clients.
 export type ProjectHost = {
+  beforeProjectRemoval?(projectId: string): void;
   threadRecords(): ThreadRecord[];
   // Changes a thread's record, then saves it and sends its summary. `note`
   // goes in the transcript.
@@ -71,6 +72,9 @@ export type CreateProjectParams = {
 };
 
 export type UpdateProjectParams = {
+  // The values the editor started from. Checked on the owning runner in
+  // the same call as the write, so another thread cannot be overwritten.
+  ifUnchanged?: { goals?: string; state?: string; notes?: string };
   title?: string;
   folders?: string[];
   goals?: string;
@@ -81,7 +85,7 @@ export type UpdateProjectParams = {
   notion?: string;
   archived?: boolean;
   // Makes it a part of that project (id, id prefix or title), or with ''
-  // a project of its own again (docs/protocol.md, Projects, "Parts").
+  // a project of its own again (docs/protocol/projects.md, Projects, "Parts").
   parent?: string;
   // Who's changing the title, kept as titleBy. Absent counts as Mike, so a
   // name from somewhere unknown is never renamed by the librarian.
@@ -149,11 +153,26 @@ export class Projects {
       if (p && typeof p.id === 'string' && typeof p.title === 'string') this.items.set(p.id, { ...p, folders: p.folders ?? [], goals: p.goals ?? '', state: p.state ?? '', notes: p.notes ?? '', links: p.links ?? [] });
     }
     this.checkParents();
+    this.dropUncheckedIcons();
     // A deleted thread changes its projects' counts.
     this.unlisten = host.onNotification((n) => {
       if (n.method === 'thread.deleted') this.publish();
     });
     this.log.info('projects loaded', { count: this.items.size });
+  }
+
+  // A picture copy an older runner kept as the repo had it (any size, or an
+  // SVG) is dropped before any app is sent its path, so the desktop app never
+  // decodes one (Daybreak, 24 Nov). The project goes back to automatic and
+  // the librarian finds it a checked one, or a symbol, within seconds.
+  private dropUncheckedIcons(): void {
+    for (const rec of this.items.values()) {
+      const image = rec.icon?.image;
+      if (!image || storedIconOkSync(image)) continue;
+      this.log.warn('project icon copy not taken; back to automatic', { id: rec.id, by: rec.icon?.by, image: image.path });
+      removeIcons(this.iconDir, rec.id);
+      delete rec.icon;
+    }
   }
 
   stop(): void {
@@ -287,7 +306,7 @@ export class Projects {
   }
 
   // What a session starting on the thread is told about its projects
-  // (docs/protocol.md, "The brief"), or undefined when it's in none.
+  // (docs/protocol/projects.md, "The brief"), or undefined when it's in none.
   brief(rec: ThreadRecord): string | undefined {
     const projects = (rec.projects ?? []).map((m) => this.items.get(m.id)).filter((p): p is ProjectRecord => Boolean(p && !p.archived));
     if (!projects.length) return undefined;
@@ -392,6 +411,13 @@ export class Projects {
 
   update(projectId: string, params: UpdateProjectParams): Project {
     const rec = this.must(projectId);
+    if (params.ifUnchanged !== undefined) {
+      const expected = params.ifUnchanged;
+      if (!expected || typeof expected !== 'object' || Array.isArray(expected)) throw bad('ifUnchanged must name the fields the editor started from.');
+      for (const field of ['goals', 'state', 'notes'] as const) {
+        if (expected[field] !== undefined && (typeof expected[field] !== 'string' || rec[field] !== expected[field])) throw bad(`The project ${field} changed while you were editing. Your draft is kept; read the newer text before saving again.`);
+      }
+    }
     const next = { ...rec };
     if (params.title !== undefined) next.title = checkTitle(params.title);
     if (next.title !== rec.title) next.titleBy = params.by ?? 'mike';
@@ -474,6 +500,7 @@ export class Projects {
     const from = this.must(projectId);
     const into = this.must(intoId);
     if (from.id === into.id) throw bad("A project can't be merged into itself.");
+    this.mustHost().beforeProjectRemoval?.(from.id);
     const now = this.iso();
     const kept: ProjectRecord = {
       ...into,
@@ -511,6 +538,7 @@ export class Projects {
 
   delete(projectId: string): Record<string, never> {
     const rec = this.must(projectId);
+    this.mustHost().beforeProjectRemoval?.(rec.id);
     for (const t of this.threadsIn(rec.id)) {
       this.mustHost().editThread(t, (r) => {
         r.projects = (r.projects ?? []).filter((m) => m.id !== rec.id);
@@ -623,7 +651,7 @@ export class Projects {
     if (choice.path !== undefined && choice.symbol !== undefined) throw bad('Give a picture or a symbol, not both.');
     if (choice.path !== undefined) {
       const src = path.resolve(expandHome(choice.path.trim()));
-      if (!/\.(png|jpe?g|webp|svg|icns|ico|gif|heic|tiff?)$/i.test(src)) throw bad('An icon is a picture: PNG, JPEG, WebP, SVG, ICNS or ICO.');
+      if (!/\.(png|icns|ico)$/i.test(src)) throw bad('An icon is a picture: PNG, ICNS or ICO (no SVG, JPEG or WebP since 24 Nov 2026, as what a renderer makes of one can\'t be checked before it draws it).');
       const hash = await fileHash(src);
       if (!hash) throw bad(`Picture not found (or over 10 MB): ${src}`);
       const image = await storeIcon(src, this.iconDir, rec.id, hash);
@@ -920,6 +948,7 @@ export function projectMethods(projects: Projects): Record<string, (p: Record<st
     }),
     'projects.update': (p) => ({
       project: projects.update(reqStr(p, 'projectId'), {
+        ...(p.ifUnchanged !== undefined ? { ifUnchanged: p.ifUnchanged as UpdateProjectParams['ifUnchanged'] } : {}),
         title: str(p, 'title'),
         folders: strList(p, 'folders'),
         goals: str(p, 'goals'),
@@ -990,7 +1019,7 @@ function bool(p: Record<string, unknown>, k: string): boolean | undefined {
 export const DRAIN_PROJECT_OPS = ['list', 'get', 'find', 'create', 'update', 'editNotes', 'appendNote', 'addLinks', 'removeLinks', 'changeMembership', 'chooseIcon'] as const;
 export type DrainProjectOp = (typeof DRAIN_PROJECT_OPS)[number];
 
-// drain.projects (docs/protocol.md, "Handovers"): a kept thread's project
+// drain.projects (docs/protocol/updates.md, "Handovers"): a kept thread's project
 // tool call, made here because projects.json is this runner's now. The
 // arguments are the ones the tool built on the draining runner, maker
 // included, so an agent's change still counts as the agent's.

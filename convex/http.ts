@@ -14,6 +14,8 @@ import { MAX_RUNNER_UPLOAD_BYTES } from './sync';
 import { PHONE_UPLOADS } from './phone';
 import { takeUpload } from './uploads';
 import { safeDecode, withCard } from './shareCard';
+import { promoteRoute } from './boxImage';
+import { cappedJson } from './httpJson';
 
 const http = httpRouter();
 
@@ -103,12 +105,17 @@ http.route({
   path: '/relay/verify',
   method: 'POST',
   handler: httpAction(async (ctx, request) => {
-    const b = (await request.json().catch(() => null)) as { nonce?: unknown } | null;
+    const b = await cappedJson(request, 1024);
+    if (b === 'tooBig') return new Response('request body too large', { status: 413 });
     const nonce = typeof b?.nonce === 'string' && /^[0-9a-f]{48}$/.test(b.nonce) ? b.nonce : null;
     const ok = nonce ? await ctx.runMutation(internal.devices.takeRelayCheck, { nonce }) : false;
     return new Response(JSON.stringify({ ok }), { status: ok ? 200 : 404, headers: { 'Content-Type': 'application/json' } });
   }),
 });
+
+// The box-image workflow promoting the image a new box boots, with a GitHub
+// Actions OIDC token (boxImage.ts says what it checks).
+http.route({ path: '/box-image/promote', method: 'POST', handler: promoteRoute });
 
 // The three upload routes below take their one-use ticket the same way
 // (uploads.ts takeUpload): claimed before the body is read, the body read
@@ -116,7 +123,7 @@ http.route({
 
 // A runner key's uploads (sync:iconUploadUrl hands out this URL with a
 // one-use ticket): the file is stored here and recorded as that runner's,
-// so its key can attach it, and only it (docs/protocol.md, "Runner keys").
+// so its key can attach it, and only it (docs/protocol/keys.md, "Runner keys").
 // Answers { storageId } as Convex's own upload URL does, so the runner's
 // uploader is the same for both. 429: over an allowance, try again later;
 // 403: this ticket won't do.
